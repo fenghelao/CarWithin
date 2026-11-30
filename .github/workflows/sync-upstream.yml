@@ -24,6 +24,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/xmz28/CarWithin.git
+          git fetch upstream
           git fetch upstream '+refs/tags/*:refs/tags/*'
           git checkout main
           git merge upstream/main --no-edit
