@@ -2,6 +2,8 @@ name: sync-upstream
 
 # 每周一 09:00（北京时间）把上游 xmz28/CarWithin 的更新同步到本 fork。
 # 只同步代码和 tag，不同步上游 release 里的附件（新版 IPA 仍在上游 release 里）。
+# tag 以上游为准强制同步：fork 里手工补建的 tag 可能与上游的带注释 tag 指向不同对象，
+# 普通 fetch 会报 "would clobber existing tag" 而失败，所以取 tag 和推 tag 都用强制 refspec。
 on:
   schedule:
     - cron: '0 1 * * 1' # 01:00 UTC = 09:00 CST，每周一
@@ -22,7 +24,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/xmz28/CarWithin.git
-          git fetch upstream --tags
+          git fetch upstream '+refs/tags/*:refs/tags/*'
           git checkout main
           git merge upstream/main --no-edit
-          git push origin main --tags
+          git push origin main
+          git push origin '+refs/tags/*:refs/tags/*'
