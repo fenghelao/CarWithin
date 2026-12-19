@@ -29,7 +29,7 @@ public final class P2pController {
     private Target target;
     private Route route;
     private int generation, verification;
-    private boolean closed, connecting, awaitingGroup;
+    private boolean closed, connecting, awaitingGroup, requestedConnection, scanning;
     private final BroadcastReceiver receiver=new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction();
@@ -67,11 +67,14 @@ public final class P2pController {
         return true;
     }
     public void scan() {
-        if(connecting || !ready())return;
+        if(connecting || route!=null || !ready())return;
+        scanning=true;
+        int gen=++generation;
         if(route==null)listener.connectionStatus("正在扫描 P2P 设备…",false);
         manager.discoverPeers(channel,new WifiP2pManager.ActionListener() {
-            @Override public void onSuccess(){refreshPeers();}
+            @Override public void onSuccess(){if(current(gen))refreshPeers();}
             @Override public void onFailure(int reason){
+                if(!current(gen))return;
                 String message="P2P 扫描失败（"+reason+"），请检查 Wi-Fi 和定位开关";
                 listener.log(message);
                 if(!connecting && route==null)listener.connectionStatus(message,false);
@@ -80,18 +83,43 @@ public final class P2pController {
     }
 
     private void refreshPeers() {
-        if(ready())manager.requestPeers(channel,list->{
-            if(closed)return;
+        int gen=generation;
+        if(scanning && ready())manager.requestPeers(channel,list->{
+            if(!current(gen) || !scanning)return;
             listener.peers(new ArrayList<>(list.getDeviceList()));
             if(!connecting && route==null)listener.connectionStatus(
-                    list.getDeviceList().isEmpty()?"正在查找设备，请确认仪表已开启投屏":"请选择要连接的仪表",false);
+                    list.getDeviceList().isEmpty()?"正在查找 P2P 设备，请确认仪表可被发现":"已完成搜索",false);
+        });
+    }
+
+    // Read an existing group without discovery, joining, or claiming ownership.
+    public void inspect(java.util.function.Consumer<Target> result) {
+        if(!ready()){result.accept(null);return;}
+        int gen=generation;
+        manager.requestGroupInfo(channel,group->{
+            if(!current(gen))return;
+            WifiP2pDevice owner=group!=null && !group.isGroupOwner() ? group.getOwner() : null;
+            Target candidate=null;
+            if(owner!=null && owner.deviceAddress!=null){
+                String name=owner.deviceName;
+                if(name==null || name.trim().isEmpty())name=group.getNetworkName();
+                if(name!=null)try{candidate=new Target(name,owner.deviceAddress);}
+                catch(IllegalArgumentException ignored){}
+            }
+            result.accept(candidate);
         });
     }
 
     public void connect(Target wanted, boolean automatic) {
+        connect(wanted,automatic,false);
+    }
+
+    public void connect(Target wanted, boolean automatic, boolean existingOnly) {
         if(!ready() || connecting)return;
         if(route!=null && route.target().equals(wanted))return;
         int gen=++generation;
+        scanning=false;
+        requestedConnection=false;
         target=wanted;
         invalidate();
         connecting=true;
@@ -100,21 +128,19 @@ public final class P2pController {
         manager.requestGroupInfo(channel,group->{
             if(!current(gen))return;
             if(group==null) {
-                findTarget(gen, SystemClock.elapsedRealtime()+10000, true);
+                if(existingOnly)fail("原来的 P2P 连接已断开，请重新检查");
+                else findTarget(gen, SystemClock.elapsedRealtime()+10000, true);
             } else if(matchesGroup(group)) {
                 awaitingGroup=true;
                 verify(gen);
-            } else if(automatic) {
-                fail("已有其他 P2P 连接，请手动扫描并选择仪表");
             } else {
-                manager.removeGroup(channel,action("清理旧组",()->findTarget(
-                        gen, SystemClock.elapsedRealtime()+10000, true),gen));
+                fail("已有其他 P2P 连接，请先在系统中断开后再连接仪表");
             }
         });
         main.postDelayed(()->{
             if(!current(gen) || !connecting)return;
-            fail("P2P 连接超时，请检查仪表投屏模式后重试");
-            if(ready())manager.cancelConnect(channel,null);
+            if(requestedConnection && ready())manager.cancelConnect(channel,null);
+            fail("P2P 连接超时，请检查仪表是否可连接后重试");
         },30000);
     }
 
@@ -143,6 +169,7 @@ public final class P2pController {
         config.wps.setup=WpsInfo.PBC;
         config.groupOwnerIntent=0;
         updateStatus("正在连接 "+target.name()+"，请留意系统提示");
+        requestedConnection=true;
         manager.connect(channel,config,action("连接请求",()->{
             awaitingGroup=true;
             verify(gen);
@@ -162,6 +189,8 @@ public final class P2pController {
 
     private void fail(String message) {
         generation++;
+        scanning=false;
+        requestedConnection=false;
         target=null;
         connecting=false;
         awaitingGroup=false;
@@ -227,11 +256,17 @@ public final class P2pController {
     }
     private void invalidate(){verification++;route=null;listener.route(null);}
     public void disconnect() {
+        final Target previous=requestedConnection ? target : null;
+        final boolean pending=connecting;
         fail("已断开 P2P");
-        if(ready()){
-            manager.cancelConnect(channel,null);
+        final int gen=generation;
+        if(previous!=null && ready()){
+            if(pending)manager.cancelConnect(channel,null);
             manager.requestGroupInfo(channel,group->{
-                if(target==null && group!=null)manager.removeGroup(channel,null);
+                if(!current(gen) || target!=null || group==null || group.isGroupOwner())return;
+                WifiP2pDevice owner=group.getOwner();
+                if(owner!=null && previous.matchesOwner(owner.deviceName,group.getNetworkName(),owner.deviceAddress))
+                    manager.removeGroup(channel,null);
             });
         }
     }

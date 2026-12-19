@@ -4,6 +4,9 @@ name: sync-upstream
 # 只同步代码和 tag，不同步上游 release 里的附件（新版 IPA 仍在上游 release 里）。
 # tag 以上游为准强制同步：fork 里手工补建的 tag 可能与上游的带注释 tag 指向不同对象，
 # 普通 fetch 会报 "would clobber existing tag" 而失败，所以取 tag 和推 tag 都用强制 refspec。
+# 上游的 workflow 文件不进 fork：Actions 的 GITHUB_TOKEN 没有推送 workflow 文件的权限，
+# 上游一旦新增/修改 .github/workflows，merge 后 push 会被拒。合并后把该目录恢复为
+# fork 合并前的状态（只留本同步脚本），再 amend 进 merge commit。
 on:
   schedule:
     - cron: '0 1 * * 1' # 01:00 UTC = 09:00 CST，每周一
@@ -27,6 +30,15 @@ jobs:
           git fetch upstream
           git fetch upstream '+refs/tags/*:refs/tags/*'
           git checkout main
+          PRE=$(git rev-parse HEAD)
           git merge upstream/main --no-edit
+          # 排除上游 workflow 文件：删掉 fork 原本没有的，恢复 fork 原有的
+          for f in .github/workflows/*; do
+            git cat-file -e "$PRE:$f" 2>/dev/null || git rm -q "$f"
+          done
+          git checkout "$PRE" -- .github/workflows
+          if ! git diff --cached --quiet; then
+            git commit --amend --no-edit
+          fi
           git push origin main
           git push origin '+refs/tags/*:refs/tags/*'

@@ -4,6 +4,9 @@ import CoreGraphics
 /// Owns read-only battery telemetry and settings independently of CarPlay connection configuration.
 /// CoreBluetooth callbacks and all UI work stay on the main queue.
 final class ANTBMSController: NSObject {
+    var liveActivityRows: (() -> [SettingsRow])?
+    var isReadingEnabled: Bool { bmsEnabledSwitch.isOn }
+    var onLiveReading: ((ANTBMSReading?) -> Void)?
     var onImage: ((CGImage?, ANTBMSCardConfiguration) -> Void)?
     var onLog: ((String) -> Void)?
     var aspectRatio: CGFloat = 848 / 480 { didSet { if aspectRatio != oldValue { refreshBMS() } } }
@@ -32,21 +35,36 @@ final class ANTBMSController: NSObject {
     private let bmsClient = ANTBMSClient()
     private let bmsOverlay = BMSOverlayPresenter()
     private let bmsEnabledSwitch = UISwitch()
+    private let bmsOverlaySwitch = UISwitch()
     private let bmsPosition = ChoiceMenu(items: ANTBMSCardConfiguration.Position.allCases.map(\.title))
     private let bmsCardSize = ChoiceMenu(items: ANTBMSCardConfiguration.Size.allCases.map(\.title))
     private let bmsCardBackground = ChoiceMenu(items: ANTBMSCardConfiguration.Background.allCases.map(\.title))
     private var bmsCardConfiguration = ANTBMSCardConfiguration()
+    private let bmsCardStyleControl = ChoiceMenu(items: ANTBMSCardConfiguration.Style.allCases.map(\.title))
+    private let bmsLossControl = ChoiceMenu(items: ANTBMSCardConfiguration.LossDisplay.allCases.map(\.title))
+    private let bmsPositionStatus = StatusLabel()
     private var bmsFieldSwitches: [ANTBMSCardConfiguration.Field: UISwitch] = [:]
     private let bmsCardPreview = BMSCardPreviewView()
     private let bmsCardPreviewStatus = StatusLabel()
     private let bmsStatus = StatusLabel()
     private let bmsDetails = StatusLabel()
     private let bmsLiveSummary = BMSLiveSummaryView()
-    private var bmsDeviceList: [UUID] = []
+    private weak var bmsDevicePage: SettingsPageController?
+    private var bmsDeviceList: [BMSScanResults.Device] = []
 
     override init() {
         super.init()
         configureBMS()
+        NotificationCenter.default.addObserver(self, selector: #selector(appWillEnterForeground),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appWillEnterForeground() {
+        refreshBMS(forceSettingsUI: true)
     }
 
     /// Called for all receiver modes, including sending local CarPlay to an iPad.
@@ -76,13 +94,41 @@ final class ANTBMSController: NSObject {
     private func configureBMS() {
         bmsEnabledSwitch.isOn = UserDefaults.standard.bool(forKey: "antBMSEnabled")
         bmsEnabledSwitch.addTarget(self, action: #selector(bmsSettingsChanged), for: .valueChanged)
-        bmsPosition.addTarget(self, action: #selector(bmsCardAppearanceChanged), for: .valueChanged)
+        bmsOverlaySwitch.isOn = UserDefaults.standard.object(forKey: "bmsOverlayOutput") as? Bool ?? true
+        bmsOverlaySwitch.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            UserDefaults.standard.set(self.bmsOverlaySwitch.isOn, forKey: "bmsOverlayOutput")
+            self.refreshBMS()
+        }, for: .valueChanged)
+        bmsPosition.reappliesSelection = true
+        bmsPosition.addTarget(self, action: #selector(bmsCardPositionChanged), for: .valueChanged)
         bmsCardBackground.addTarget(self, action: #selector(bmsCardAppearanceChanged), for: .valueChanged)
         bmsCardConfiguration = ANTBMSCardConfiguration(
             savedFields: UserDefaults.standard.stringArray(forKey: "antBMSCardFields"),
             sizeRawValue: UserDefaults.standard.object(forKey: "antBMSCardSize") as? Int,
             positionRawValue: UserDefaults.standard.object(forKey: "antBMSPosition") as? Int,
-            backgroundRawValue: UserDefaults.standard.object(forKey: "antBMSCardBackground") as? Int)
+            backgroundRawValue: UserDefaults.standard.object(forKey: "antBMSCardBackground") as? Int,
+            styleRawValue: UserDefaults.standard.object(forKey: "antBMSCardStyle") as? Int,
+            lossDisplayRawValue: UserDefaults.standard.object(forKey: "antBMSCardLoss") as? Int,
+            anchorX: UserDefaults.standard.object(forKey: "antBMSCardAnchorX") as? Double,
+            anchorY: UserDefaults.standard.object(forKey: "antBMSCardAnchorY") as? Double)
+        bmsCardStyleControl.selectedSegmentIndex = bmsCardConfiguration.style.rawValue
+        bmsLossControl.selectedSegmentIndex = bmsCardConfiguration.lossDisplay.rawValue
+        bmsCardStyleControl.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.bmsCardConfiguration.style = ANTBMSCardConfiguration.Style(rawValue: self.bmsCardStyleControl.selectedSegmentIndex) ?? .classic
+            self.saveBMSCardConfiguration()
+        }, for: .valueChanged)
+        bmsLossControl.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.bmsCardConfiguration.lossDisplay = ANTBMSCardConfiguration.LossDisplay(rawValue: self.bmsLossControl.selectedSegmentIndex) ?? .legacy
+            self.saveBMSCardConfiguration()
+        }, for: .valueChanged)
+        bmsCardPreview.onMove = { [weak self] anchor in
+            guard let self else { return }
+            self.bmsCardConfiguration.customAnchor = anchor
+            self.saveBMSCardConfiguration()
+        }
         bmsCardSize.selectedSegmentIndex = bmsCardConfiguration.size.rawValue
         bmsPosition.selectedSegmentIndex = bmsCardConfiguration.position.rawValue
         bmsCardBackground.selectedSegmentIndex = bmsCardConfiguration.background.rawValue
@@ -127,8 +173,11 @@ final class ANTBMSController: NSObject {
         saveBMSCardConfiguration()
     }
 
+    @objc private func bmsCardPositionChanged() {
+        bmsCardConfiguration.snap(to: ANTBMSCardConfiguration.Position(rawValue: bmsPosition.selectedSegmentIndex) ?? .topRight)
+        saveBMSCardConfiguration()
+    }
     @objc private func bmsCardAppearanceChanged() {
-        bmsCardConfiguration.position = ANTBMSCardConfiguration.Position(rawValue: bmsPosition.selectedSegmentIndex) ?? .topRight
         bmsCardConfiguration.background = ANTBMSCardConfiguration.Background(rawValue: bmsCardBackground.selectedSegmentIndex) ?? .standard
         saveBMSCardConfiguration()
     }
@@ -138,41 +187,64 @@ final class ANTBMSController: NSObject {
         UserDefaults.standard.set(bmsCardConfiguration.size.rawValue, forKey: "antBMSCardSize")
         UserDefaults.standard.set(bmsCardConfiguration.position.rawValue, forKey: "antBMSPosition")
         UserDefaults.standard.set(bmsCardConfiguration.background.rawValue, forKey: "antBMSCardBackground")
+        UserDefaults.standard.set(bmsCardConfiguration.style.rawValue, forKey: "antBMSCardStyle")
+        UserDefaults.standard.set(bmsCardConfiguration.lossDisplay.rawValue, forKey: "antBMSCardLoss")
+        UserDefaults.standard.set(bmsCardConfiguration.customAnchor?.x, forKey: "antBMSCardAnchorX")
+        UserDefaults.standard.set(bmsCardConfiguration.customAnchor?.y, forKey: "antBMSCardAnchorY")
+        bmsCardStyleControl.selectedSegmentIndex = bmsCardConfiguration.style.rawValue
+        bmsLossControl.selectedSegmentIndex = bmsCardConfiguration.lossDisplay.rawValue
+        bmsPosition.selectedSegmentIndex = bmsCardConfiguration.position.rawValue
+        bmsCardSize.selectedSegmentIndex = bmsCardConfiguration.size.rawValue
+        bmsCardBackground.selectedSegmentIndex = bmsCardConfiguration.background.rawValue
+        for (field, control) in bmsFieldSwitches { control.isOn = bmsCardConfiguration.fields.contains(field) }
         refreshBMS()
         reloadVisibleSettings()
     }
 
     private func applyBMSCardPreset(_ fields: [ANTBMSCardConfiguration.Field]) {
-        bmsCardConfiguration = ANTBMSCardConfiguration(savedFields: fields.map(\.rawValue),
-            sizeRawValue: bmsCardConfiguration.size.rawValue,
-            positionRawValue: bmsCardConfiguration.position.rawValue,
-            backgroundRawValue: bmsCardConfiguration.background.rawValue)
+        var updated = bmsCardConfiguration
+        // Replace content only; appearance and custom placement stay intact.
+        for field in fields { _ = updated.set(field, visible: true) }
+        for field in ANTBMSCardConfiguration.Field.allCases where !fields.contains(field) { _ = updated.set(field, visible: false) }
+        for (index, field) in fields.enumerated() { updated.move(field, to: index) }
+        bmsCardConfiguration = updated
         for (field, control) in bmsFieldSwitches { control.isOn = bmsCardConfiguration.fields.contains(field) }
         saveBMSCardConfiguration()
     }
 
-    private func refreshBMS() {
+    private func refreshBMS(forceSettingsUI: Bool = false) {
         let reading = bmsClient.freshReading
+        onLiveReading?(bmsEnabledSwitch.isOn ? reading : nil)
         if bmsSessionStartedAt != nil, bmsSessionDevice != bmsClient.selectedID || bmsSessionFamily != bmsClient.selectedFamily || bmsClient.isConfirmingSelection {
             finishBMSSession()
             if receiving, bmsEnabledSwitch.isOn { beginBMSSessionIfNeeded() }
         }
+        let settingsVisible = forceSettingsUI || (rootPage != nil && UIApplication.shared.applicationState != .background)
         if bmsSessionStartedAt != nil { bmsSession.advanceRecording(to: ProcessInfo.processInfo.systemUptime) }
         if bmsSessionStartedAt != nil, !bmsClient.isConfirmingSelection, let sample = bmsClient.sample, sample.uptime >= bmsSessionMinimumUptime,
            bmsSession.append(sample, now: ProcessInfo.processInfo.systemUptime) {
-            bmsTrend.points = bmsSession.points
             if sample.uptime - lastBMSSaveUptime >= 15 {
                 checkpointBMSSession(completed: false)
                 lastBMSSaveUptime = sample.uptime
-                reloadVisibleSettings()
+                if settingsVisible, let visible = rootPage?.navigationController?.topViewController,
+                   visible !== bmsDevicePage {
+                    reloadVisibleSettings()
+                }
             }
         }
+        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn && bmsOverlaySwitch.isOn, reading: reading, status: bmsClient.status,
+                          configuration: bmsCardConfiguration)
+        guard settingsVisible else { return }
+        bmsPositionStatus.text = bmsCardConfiguration.customAnchor.map {
+            String(format: "自定义位置 · 横向 %.0f%% · 纵向 %.0f%%", $0.x * 100, $0.y * 100)
+        } ?? bmsCardConfiguration.position.title
+        bmsTrend.points = bmsSession.points
         bmsSessionStatus.text = bmsStatisticsText(bmsSession)
         refreshLiveBMSRecord()
-        bmsStatus.text = bmsEnabledSwitch.isOn ? bmsClient.status : "BMS 显示已关闭"
-        bmsLiveSummary.update(reading)
+        bmsStatus.text = bmsEnabledSwitch.isOn ? bmsClient.status : CWL("BMS 读取已关闭")
+        bmsLiveSummary.update(reading, visibleFields: bmsClient.selectedFamily == .xiaoha ? [.charge] : nil)
         if let reading {
-            let card = ANTBMSCardConfiguration.Field.allCases.map { $0.title + " " + $0.text(reading) }.joined(separator: " · ")
+            let card = ANTBMSCardConfiguration().fields.map { $0.title + " " + $0.text(reading) }.joined(separator: " · ")
             let temperature = reading.maximumTemperature.map { String(format: "%.0f°C", $0) } ?? "--"
             let mos = reading.mosTemperature.map { String(format: "%.0f°C", $0) } ?? "--"
             let capacity = reading.available.contains("capacity") ? String(format: "%.2f Ah", reading.capacityAh) : "--"
@@ -190,29 +262,42 @@ final class ANTBMSController: NSObject {
         } else {
             bmsDetails.text = "电量 -- · 电压 -- · 电流 -- · 功率 --\n等待所选板型的有效实时数据。"
         }
-        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn, reading: reading, status: bmsClient.status,
-                          configuration: bmsCardConfiguration)
-        bmsCardPreview.update(reading: reading, configuration: bmsCardConfiguration,
-                             aspectRatio: aspectRatio, family: bmsClient.selectedFamily)
+        if forceSettingsUI || bmsCardPreview.window != nil {
+            bmsCardPreview.update(reading: reading, configuration: bmsCardConfiguration,
+                                 aspectRatio: aspectRatio, family: bmsClient.selectedFamily)
+        }
         bmsCardPreviewStatus.text = reading == nil ? "示例数据 · 当前没有实时读数" : "实时数据 · " + bmsClient.selectedFamily.title
-        let ids = bmsClient.devices.map(\.id)
         let key = "\(bmsClient.selectedID?.uuidString ?? "")|\(bmsClient.selectedFamily.rawValue)|\(bmsClient.isConfirmingSelection)|\(reading != nil)|\(bmsClient.isScanning)"
-        if ids != bmsDeviceList || key != bmsStructureKey {
-            bmsStructureKey = key
-            bmsDeviceList = ids
+        if let picker = bmsDevicePage, picker.navigationController?.topViewController === picker {
+            guard !picker.tableView.isTracking, !picker.tableView.isDragging,
+                  !picker.tableView.isDecelerating else { return }
+            let devices = bmsClient.found.devices
+            if key != bmsStructureKey || devices != bmsDeviceList {
+                bmsDeviceList = devices
+                picker.reload()
+            } else {
+                picker.refreshDetails()
+            }
+        } else if key != bmsStructureKey {
             reloadVisibleSettings()
         }
+        bmsStructureKey = key
     }
     func settingsPage() -> SettingsPageController {
         let root = page("电池与 BMS") { [unowned self] in
             [SettingsSection(CWL("电池与保护板"), [
-                .control("读取并显示 BMS", self.bmsEnabledSwitch),
+                .control(CWL("读取 BMS 数据"), self.bmsEnabledSwitch),
                 .note(self.bmsStatus),
                 .page("连接设备", icon: ("antenna.radiowaves.left.and.right", .systemBlue), detail: { [unowned self] in
                     self.bmsClient.selectedName
                 }) { [unowned self] in self.bmsDevicesPage() }
             ]),
-            SettingsSection("实时电池", footer: "只显示最近 5 秒内的有效数据，断开后自动清空旧值。", [.view(self.bmsLiveSummary)]),
+            SettingsSection(CWL("数据显示"), [
+                .control(CWL("在悬浮窗显示 BMS"), icon: ("rectangle.topthird.inset.filled", .systemBlue), self.bmsOverlaySwitch)
+            ] + (self.liveActivityRows?() ?? [])),
+            SettingsSection("实时电池", footer: self.bmsClient.selectedFamily == .xiaoha
+                ? "小哈仅从 HBB 名称广播读取电量，不建立 GATT 连接。后台更新受 iOS 广播限制，超过 5 秒没有有效广播会清空旧值。"
+                : "只显示最近 5 秒内的有效数据，断开后自动清空旧值。总容量为设备报告的额定或配置容量，不代表实测健康容量；陆行剩余容量按 SOC × 额定容量计算。未提供的容量显示 --。", [.view(self.bmsLiveSummary)]),
             SettingsSection("显示与记录", [
                 .page(CWL("板型与支持范围"), icon: ("cpu", .systemBlue), detail: { [unowned self] in
                     self.bmsClient.selectedFamily.title
@@ -223,7 +308,9 @@ final class ANTBMSController: NSObject {
                 .page("本次统计与记录", icon: ("chart.xyaxis.line", .systemGreen)) { [unowned self] in self.bmsStatisticsPage() },
                 .page("电池详情", icon: ("list.bullet.rectangle", .systemGray)) { [unowned self] in
                     self.page("电池详情") { [unowned self] in
-                        [SettingsSection("实时参数", footer: "仅显示所选协议已返回的字段。蚂蚁、蓝宝和陆行保留原厂电流符号；其他适配器以放电为正。", [.note(self.bmsDetails)])]
+                        [SettingsSection("实时参数", footer: self.bmsClient.selectedFamily.requiresTrial
+                            ? CWL("实验档保留设备上报的电流符号，请与原厂 App 核对充放电方向。")
+                            : "仅显示所选协议已返回的字段。蚂蚁、蓝宝和陆行保留原厂电流符号；其他适配器以放电为正。", [.note(self.bmsDetails)])]
                     }
                 }
             ])]
@@ -235,11 +322,12 @@ final class ANTBMSController: NSObject {
             if self.receiving { self.beginBMSSessionIfNeeded() }
         }
         rootPage = root
+        refreshBMS(forceSettingsUI: true)
         return root
     }
 
     private func bmsDevicesPage() -> SettingsPageController {
-        page("BMS 连接设备") { [unowned self] in
+        let picker = page("BMS 连接设备") { [unowned self] in
             var sections = [SettingsSection("当前设备", [
                 .info("已记住的设备", self.bmsClient.selectedName),
                 .note(self.bmsStatus)
@@ -263,11 +351,15 @@ final class ANTBMSController: NSObject {
                     self.reloadVisibleSettings()
                 }
             ]))
-            let devices = self.bmsClient.devices.map { device in
-                var row = SettingsRow.action(device.name, detail: { "\(device.rssi) dBm" }) { [unowned self] in
+            let devices = self.bmsClient.found.devices.map { device in
+                let family = self.bmsClient.suggestedFamily(for: device.id)?.title ?? CWL("通用蓝牙串口 · 请选择实际板型")
+                var row = SettingsRow.action(device.name ?? CWL("未命名设备")) { [unowned self] in
                     self.chooseBMSFamily(for: device.id)
                 }
-                row.subtitle = { device.family?.title ?? CWL("通用蓝牙串口 · 请选择实际板型") }
+                row.subtitle = { [weak self] in
+                    guard let rssi = self?.bmsClient.found.signalStrength[device.id] else { return family }
+                    return "\(family) · \(rssi) dBm"
+                }
                 row.checked = { [weak self] in self?.bmsClient.savedID == device.id }
                 return row
             }
@@ -275,6 +367,8 @@ final class ANTBMSController: NSObject {
                 devices.isEmpty ? [.info("暂无设备", "点击上方扫描")] : devices))
             return sections
         }
+        bmsDevicePage = picker
+        return picker
     }
 
     private func bmsFamilyPage() -> SettingsPageController {
@@ -290,49 +384,55 @@ final class ANTBMSController: NSObject {
                         .action(CWL("设置模块登录信息"), icon: ("key", .systemBlue)) { [unowned self] in self.configureBMSAccess() }
                     ]))
                 }
-                let rows = BMSFamily.allCases.map { family -> SettingsRow in
-                    var row = SettingsRow.action(family.title) { [unowned self] in
-                        self.bmsClient.setFamily(family); self.reloadVisibleSettings()
+                for category in BMSFamily.Category.allCases {
+                    let rows = category.families.map { family -> SettingsRow in
+                        var row = SettingsRow.action(family.title) { [unowned self] in
+                            let verify = family.requiresTrial && !self.bmsClient.isConfirmingSelection
+                            self.bmsClient.setFamily(family)
+                            self.reloadVisibleSettings()
+                            if verify, let navigation = self.rootPage?.navigationController {
+                                navigation.setViewControllers(Array(navigation.viewControllers.dropLast()) + [self.bmsSetupPage()], animated: true)
+                            }
+                        }
+                        row.checked = { [unowned self] in self.bmsClient.selectedFamily == family }
+                        row.subtitle = { family.supportDescription }
+                        return row
                     }
-                    row.checked = { [unowned self] in self.bmsClient.selectedFamily == family }
-                    row.subtitle = { family.supportDescription }
-                    return row
+                    sections.append(SettingsSection(category.title, footer: "更改后按所选协议重新连接。仅接入实时读取，不提供改参数、校准或 MOS 开关。", rows))
                 }
-                sections.append(SettingsSection(CWL("指定当前设备板型"), footer: "更改后按所选协议重新连接。各品牌仅接入实时读取，不提供改参数、校准或 MOS 开关。新增板型仍需真机核验。", rows))
             } else {
-                sections.append(SettingsSection(CWL("支持范围"), BMSFamily.allCases.map {
-                    .info($0.title, $0.supportDescription)
-                }))
+                for category in BMSFamily.Category.allCases {
+                    sections.append(SettingsSection(category.title, category.families.map {
+                        .info($0.title, $0.supportDescription)
+                    }))
+                }
             }
             return sections
         }
     }
 
     private func chooseBMSFamily(for id: UUID) {
-        let suggested = bmsClient.devices.first { $0.id == id }?.family
-        let prompt = UIAlertController(title: CWL("确认保护板型号"), message: "名称和服务只能提供提示，请按实际保护板选择。连接后核对读数，再保存到此设备。", preferredStyle: .actionSheet)
-        let families = BMSFamily.allCases.sorted { left, right in
-            if left == right { return false }
-            if left == suggested { return true }
-            if right == suggested { return false }
-            return BMSFamily.allCases.firstIndex(of: left)! < BMSFamily.allCases.firstIndex(of: right)!
-        }
-        for family in families {
-            let title = family.title + (family == suggested ? "（设备提示）" : "")
-            prompt.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                guard let self else { return }
-                guard self.bmsClient.select(id, family: family, requiresConfirmation: true) else {
-                    self.alert(CWL("设备列表已更新"), CWL("请重新扫描并选择设备。")); return
+        let suggested = bmsClient.suggestedFamily(for: id)
+        let controller = page("选择电池设备类型") { [unowned self] in
+            var sections: [SettingsSection] = []
+            for category in BMSFamily.Category.allCases {
+                let rows = category.families.map { family -> SettingsRow in
+                    var row = SettingsRow.action(family.title) { [unowned self] in
+                        guard self.bmsClient.select(id, family: family, requiresConfirmation: true) else {
+                            self.alert(CWL("设备列表已更新"), CWL("请重新扫描并选择设备。")); return
+                        }
+                        guard let navigation = self.rootPage?.navigationController else { return }
+                        // Replace the type chooser, so setup confirmation/cancellation returns to the device list.
+                        navigation.setViewControllers(Array(navigation.viewControllers.dropLast()) + [self.bmsSetupPage()], animated: true)
+                    }
+                    row.subtitle = { (family == suggested ? "设备提示 · " : "") + family.protocolDescription }
+                    return row
                 }
-                self.rootPage?.navigationController?.pushViewController(self.bmsSetupPage(), animated: true)
-            })
+                sections.append(SettingsSection(category.title, footer: "名称和服务仅提供提示，请按实际设备选择。连接后核对读数，再保存。", rows))
+            }
+            return sections
         }
-        prompt.addAction(UIAlertAction(title: "取消", style: .cancel))
-        guard let rootPage else { return }
-        let presenter: UIViewController = rootPage.navigationController ?? rootPage
-        prompt.popoverPresentationController?.sourceView = presenter.view
-        prompt.popoverPresentationController?.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
-        presenter.present(prompt, animated: true)
+        rootPage?.navigationController?.pushViewController(controller, animated: true)
     }
 
     private func configureBMSAccess() {
@@ -390,9 +490,16 @@ final class ANTBMSController: NSObject {
         bmsCardPreview.update(reading: bmsClient.freshReading, configuration: bmsCardConfiguration,
                              aspectRatio: aspectRatio, family: bmsClient.selectedFamily)
         return page("BMS 卡片显示") { [unowned self] in
-            var sections = [SettingsSection("布局", footer: "修改后立即同步到手机、九号 4.3/5/7 寸和极核 5/6.2 寸投屏，并自动保存。卡片最多两行；减少显示项可留出更多地图空间。", [
-                .control("字号", self.bmsCardSize),
-                .control("显示位置", self.bmsPosition),
+            var sections = [SettingsSection("布局", footer: "修改后自动保存并同步到投屏。九号右下角使用中号竖版，保留已选字段和顺序。可在预览中拖动微调。", [
+                .action(CWL("九号右下角"), icon: ("rectangle.bottomthird.inset.filled", .systemBlue)) { [unowned self] in
+                    self.bmsCardConfiguration.useNinebotCorner()
+                    self.saveBMSCardConfiguration()
+                },
+                .control("卡片样式", self.bmsCardStyleControl),
+                .control("卡片大小", self.bmsCardSize),
+                .control("无实时数据时", self.bmsLossControl),
+                .control("吸附到角落", self.bmsPosition),
+                .note(self.bmsPositionStatus),
                 .control("背景", self.bmsCardBackground),
                 .page("字段顺序", icon: ("arrow.up.arrow.down", .systemBlue)) { [unowned self] in
                     BMSCardOrderViewController(fields: self.bmsCardConfiguration.fields) { [weak self] field, destination in
@@ -402,22 +509,39 @@ final class ANTBMSController: NSObject {
                     }
                 }
             ])]
-            sections.append(SettingsSection("布局预览", footer: "背景为布局示意，比例随所选仪表变化。没有实时读数时使用示例数据，示例不会写入电池记录或投屏画面。", [
+            sections.append(SettingsSection("布局预览", footer: "拖动虚线框内的卡片调整位置，松手保存；也可用位置菜单与微调。背景为布局示意，比例随所选仪表变化。没有实时读数时使用示例数据，示例不会写入电池记录或投屏画面。", [
                 .note(self.bmsCardPreviewStatus), .view(self.bmsCardPreview)
+            ]))
+            sections.append(SettingsSection("场景预设", footer: "手动选择后保持固定，不随充放电自动切换。第一项为大字主值，可在字段顺序中调整。未提供的字段显示 --。", ANTBMSCardConfiguration.Scene.allCases.map { scene in
+                var row = SettingsRow.action(scene.title, icon: (scene == .riding ? "bicycle" : scene == .monitoring ? "waveform.path.ecg" : "bolt", .systemBlue)) { [unowned self] in
+                    self.bmsCardConfiguration.apply(scene); self.saveBMSCardConfiguration()
+                }
+                row.subtitle = { scene.fields.map(\.title).joined(separator: "、") }
+                return row
+            }))
+            sections.append(SettingsSection("位置微调", [
+                .action("向左移动", icon: ("arrow.left", .systemBlue)) { [unowned self] in self.bmsCardPreview.nudge(dx: -0.05, dy: 0) },
+                .action("向右移动", icon: ("arrow.right", .systemBlue)) { [unowned self] in self.bmsCardPreview.nudge(dx: 0.05, dy: 0) },
+                .action("向上移动", icon: ("arrow.up", .systemBlue)) { [unowned self] in self.bmsCardPreview.nudge(dx: 0, dy: -0.05) },
+                .action("向下移动", icon: ("arrow.down", .systemBlue)) { [unowned self] in self.bmsCardPreview.nudge(dx: 0, dy: 0.05) }
             ]))
             sections.append(SettingsSection("快捷布局", [
                 .action("精简：电量、总压、压差", icon: ("minus.circle", .systemBlue)) { [unowned self] in
                     self.applyBMSCardPreset(ANTBMSCardConfiguration.compactFields)
                 },
                 .action("常用：显示全部六项", icon: ("square.grid.2x2", .systemBlue)) { [unowned self] in
-                    self.applyBMSCardPreset(ANTBMSCardConfiguration.Field.allCases)
+                    self.applyBMSCardPreset(ANTBMSCardConfiguration().fields)
                 }
             ]))
             let fields = ANTBMSCardConfiguration.Field.allCases.compactMap { field -> SettingsRow? in
                 guard let control = self.bmsFieldSwitches[field] else { return nil }
-                return .control(field.title, control)
+                var row = SettingsRow.control(field.title, control)
+                if self.bmsClient.selectedFamily == .xiaoha {
+                    row.subtitle = { field == .charge ? "名称广播提供电量" : "小哈广播未提供此项，卡片中显示 --" }
+                }
+                return row
             }
-            sections.append(SettingsSection("显示内容", footer: "至少保留一项。单体压差以 mV 显示；未知读数显示 --，BMS 告警会保留提示。", fields))
+            sections.append(SettingsSection("显示内容", footer: "至少保留一项。单体压差以 mV 显示，容量以 Ah 显示；未知读数显示 --，有效零值正常显示。BMS 告警会保留提示。", fields))
             return sections
         }
     }

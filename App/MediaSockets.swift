@@ -35,12 +35,14 @@ final class MediaTCPListener {
 }
 
 final class MediaTCPConnection {
+    enum End { case eof, rejectedInput, ioError(Int32) }
     private let io: DispatchIO
     private let queue: DispatchQueue
     private var pending = 0
     private var stopped = false
     var onBytes: ((Data) throws -> Void)?
-    var onClose: (() -> Void)?
+    var onClose: ((End) -> Void)?
+    var reportsTerminalState = false
     init(fd: Int32, queue: DispatchQueue) {
         self.queue = queue
         var one: Int32 = 1
@@ -54,8 +56,9 @@ final class MediaTCPConnection {
         io.read(offset: 0, length: Int.max, queue: queue) { [weak self] done, data, error in
             guard let self, !self.stopped else { return }
             do { if let data, !data.isEmpty { try self.onBytes?(Data(data)) } }
-            catch { self.stop(); self.onClose?(); return }
-            if done || error != 0 { self.stop(); self.onClose?() }
+            catch { self.finish(.rejectedInput); return }
+            if error != 0 { self.finish(.ioError(error)) }
+            else if done { self.finish(.eof) }
         }
     }
     func send(_ data: Data) throws {
@@ -63,12 +66,18 @@ final class MediaTCPConnection {
         pending += data.count
         let bytes = data.withUnsafeBytes { DispatchData(bytes: $0) }
         io.write(offset: 0, data: bytes, queue: queue) { [weak self] done, _, error in
-            guard let self else { return }
+            guard let self, !self.reportsTerminalState || !self.stopped else { return }
             if done { self.pending -= data.count }
-            if error != 0 { self.stop(); self.onClose?() }
+            if error != 0 { self.finish(.ioError(error)) }
         }
     }
-    func stop() { guard !stopped else { return }; stopped = true; io.close(flags: .stop); onBytes = nil }
+    private func finish(_ reason: End) {
+        guard !reportsTerminalState || !stopped else { return }
+        let notify = onClose
+        stop()
+        notify?(reason)
+    }
+    func stop() { guard !stopped else { return }; stopped = true; io.close(flags: .stop); onBytes = nil; if reportsTerminalState { onClose = nil } }
     deinit { stop() }
 }
 
@@ -78,7 +87,9 @@ final class MediaTiming {
     private var timer: DispatchSourceTimer?
     private var pending: Data?
     private var offset: Double = 0
-    private let origin = Date().timeIntervalSince1970 + 2_208_988_800
+    private let origin: Double
+    private var mapped = false
+    var onClockMapped: (() -> Void)?
     private let monotonic = ProcessInfo.processInfo.systemUptime
     private func now() -> Double { origin + ProcessInfo.processInfo.systemUptime - monotonic + offset }
     func timestamp() -> UInt64 { Self.encode(now()).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } }
@@ -91,7 +102,9 @@ final class MediaTiming {
         let value = bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         return Double(value >> 32) + Double(value & 0xffffffff) / 4_294_967_296
     }
-    init(queue: DispatchQueue, peerAddress: String, peerPort: UInt16) throws {
+    init(queue: DispatchQueue, peerAddress: String, peerPort: UInt16, useUptimeClock: Bool = false) throws {
+        // iOS 16 local sessions only. See JohnWick2011/CarWithin-ios16fix, 38045e32.
+        origin = 2_208_988_800 + (useUptimeClock ? monotonic : Date().timeIntervalSince1970)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var remote = sockaddr_in(); remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); remote.sin_family = sa_family_t(AF_INET); remote.sin_port = peerPort.bigEndian
@@ -121,8 +134,15 @@ final class MediaTiming {
             } else if bytes[1] == 211, let pending = self.pending, message.subdata(in: 8..<16) == pending {
                 let t1 = Self.decode(pending), t2 = Self.decode(message.subdata(in: 16..<24)), t3 = Self.decode(message.suffix(8)), t4 = self.now()
                 let rtt = (t4 - t1) - (t3 - t2)
-                if rtt >= 0, rtt < 1 { self.offset += ((t2 - t1) + (t3 - t4)) / 2 }
                 self.pending = nil
+                guard rtt >= 0, rtt < 1 else { return }
+                let delta = ((t2 - t1) + (t3 - t4)) / 2
+                guard !useUptimeClock || !self.mapped || abs(delta) <= 5 else { return }
+                self.offset += delta
+                if !self.mapped {
+                    self.mapped = true
+                    self.onClockMapped?()
+                }
             }
         }
         source.setCancelHandler { close(fd) }; source.resume()

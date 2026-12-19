@@ -21,7 +21,7 @@ import Foundation
 enum BrowserReceiverPage {
     /// Sent with hello/format. An open page from an older app build reloads itself,
     /// because its in-page reconnect would otherwise keep running the old script.
-    static var version: String { "1.0.2-" + (CarWithinLanguage.isEnglish ? "en" : "zh") }
+    static var version: String { "1.0.4-" + (CarWithinLanguage.isEnglish ? "en" : "zh") }
     static var html: Data {
         if CarWithinLanguage.isEnglish,
            let url = Bundle.main.url(forResource: "Receiver.en", withExtension: "html"),
@@ -273,8 +273,10 @@ function audioStats(){
 setInterval(drainAudio,20);
 
 // ---------- connection ----------
+let socketOpenedAt=0,lastSocketMessageAt=0,readyAt=0;
 function teardown(){
  clearTimeout(firstFrameTimer);
+ readyAt=0;
  if(ws){ws.onopen=ws.onmessage=ws.onclose=ws.onerror=null;try{ws.close()}catch(e){}ws=null}
  fmt=null;shown=false;receiverReady=false;clockOffset=null;bestRtt=Infinity;
  audioOffered=false;clearAudio();audioStateChanged();
@@ -305,21 +307,24 @@ const viewerHex=Array.from(viewerBytes,b=>b.toString(16).padStart(2,'0')).join('
 const viewerID=viewerHex.replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
 function connect(){
  setStatus('正在连接 CarWithin…');
+ socketOpenedAt=lastSocketMessageAt=performance.now();
  ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/stream`);ws.binaryType='arraybuffer';
  ws.onopen=()=>{
   ping();
   const ready=()=>{
-   receiverReady=true;setStatus('已连接，正在等待画面');
+   readyAt=performance.now();receiverReady=true;setStatus('已连接，正在等待画面');
    send({type:'ready',decoder:useWebCodecs?'webcodecs':'mse',viewer:viewerID,audioClock:!!AudioContextClass});sendDisplay();requestAudio()
   };
   if(useWebCodecs){ready();return}
   setStatus('已连接，正在启动播放器…');bootMSE(ready)
  };
- ws.onmessage=e=>{if(typeof e.data==='string')onText(JSON.parse(e.data));else{const u=new Uint8Array(e.data);if(u[0]===3){onAudioPacket(u);return}received++;useWebCodecs?onPacketWC(u):onBinaryMSE(u)}};
- ws.onclose=()=>restart('连接已断开',false);ws.onerror=()=>{};
+ ws.onmessage=e=>{lastSocketMessageAt=performance.now();if(typeof e.data==='string')onText(JSON.parse(e.data));else{const u=new Uint8Array(e.data);if(u[0]===3){onAudioPacket(u);return}received++;useWebCodecs?onPacketWC(u):onBinaryMSE(u)}};
+ ws.onclose=()=>restart('连接已断开',false);ws.onerror=()=>restart('连接已断开',false);
 }
 function onText(m){
+ if(m.type==='mapCard'){updateMapCard(m);return}
  if(m.type==='hello'){
+  updateMapCard({});
   if(m.page!==PAGE_VERSION){location.reload();return}
   if(PERF[m.perf]){perfMode=m.perf;P=PERF[m.perf]}
   showTouches=!!m.showTouches;audioOffered=!!m.audio;ensureAudioPlayback();
@@ -338,7 +343,18 @@ function onText(m){
  if(m.decoder==='webcodecs')configureWC(m);else formatMSE(m);
 }
 function ping(){if(ws&&ws.readyState===1)send({type:'ping',t0:nowUs()})}
-setInterval(ping,1000);
+setInterval(()=>{
+ if(document.hidden||!ws)return;
+ const now=performance.now();
+ if((ws.readyState===0&&now-socketOpenedAt>5000)||
+    (ws.readyState===1&&now-lastSocketMessageAt>6000)){restart('连接已断开',false);return}
+ if(readyAt&&!fmt&&now-readyAt>8000){restart('长时间没有画面',false);return}
+ ping();
+},1000);
+window.addEventListener('online',()=>{
+ if(retryTimer){clearTimeout(retryTimer);retryTimer=0;boot()}
+ else if(ws){restart('连接已断开',false)}
+});
 function firstFrame(){
  if(shown)return;shown=true;attempt=0;hold.hidden=true;clearTimeout(firstFrameTimer);
  if(fmt)setStatus(`CarPlay ${fmt.width}×${fmt.height} · ${fmt.fps} · ${fmt.name} · ${connectionProtocol}`,'ok');wake();
@@ -397,7 +413,7 @@ function startDecoder(){
  decoder.configure(wcConfig);wcWaiting=true;submitted=[];
 }
 function draw(f){
- if(view.width!==f.displayWidth||view.height!==f.displayHeight){view.width=f.displayWidth;view.height=f.displayHeight}
+ if(view.width!==f.displayWidth||view.height!==f.displayHeight){view.width=f.displayWidth;view.height=f.displayHeight;positionCard()}
  ctx.drawImage(f,0,0);videoStamp=f.timestamp;videoStampAt=performance.now();
  if(clockOffset!==null){const l=(nowUs()+clockOffset-f.timestamp)/1000;if(l>-50&&l<5000)latencies.push(l)}
  f.close();framesDrawn++;lastDrawAt=performance.now();firstFrame();
@@ -598,6 +614,23 @@ setInterval(()=>{
 
 // ---------- input ----------
 const fingers=new Map();let nextFingerId=0;
+const mapCard=document.createElement('img');
+mapCard.style.cssText='position:fixed;pointer-events:none;display:none';
+document.querySelector('main').appendChild(mapCard);
+let cardRect;
+function positionCard(){
+ if(!cardRect)return;
+ const p=picture(),[x,y,w,h]=cardRect;
+ Object.assign(mapCard.style,{left:(p.x0+p.w*x)+'px',top:(p.y0+p.h*y)+'px',width:p.w*w+'px',height:p.h*h+'px',display:'block'});
+}
+function updateMapCard(m){
+ cardRect=m.rect;
+ if(!cardRect){mapCard.style.display='none';return}
+ mapCard.src='data:image/png;base64,'+m.png;
+ positionCard();
+}
+window.addEventListener('resize',positionCard);
+video.addEventListener('resize',positionCard);
 function picture(){
  const el=useWebCodecs?view:video,r=el.getBoundingClientRect();
  const vw=(useWebCodecs?view.width:video.videoWidth)||16,vh=(useWebCodecs?view.height:video.videoHeight)||9;

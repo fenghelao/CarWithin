@@ -8,26 +8,34 @@ final class ChoiceMenu: UIControl {
         let indices: [Int]
     }
     /// Groups reference the original flat indices, preserving callers and saved selections.
+    var leadingGroups: [Group] = [] { didSet { refresh() } }
     var groups: [Group] = [] { didSet { refresh() } }
     private var items: [String]
+    private let wrapsTitle: Bool
+    private var accessoryWidthLimit: CGFloat = .greatestFiniteMagnitude
     private var disabledItems = Set<Int>()
     private let button = UIButton(type: .system)
     var selectedSegmentIndex: Int = 0 { didSet { refresh() } }
+    /// Position pickers can reapply the selected corner after a free drag.
+    var reappliesSelection = false
     var numberOfSegments: Int { items.count }
     var selectedTitle: String { items.indices.contains(selectedSegmentIndex) ? items[selectedSegmentIndex] : "" }
 
-    init(items: [String]) {
+    init(items: [String], wrapsTitle: Bool = false) {
         self.items = items
+        self.wrapsTitle = wrapsTitle
         super.init(frame: .zero)
         var configuration = UIButton.Configuration.plain()
         configuration.image = UIImage(systemName: "chevron.up.chevron.down",
                                       withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote, scale: .small))
         configuration.imagePlacement = .trailing; configuration.imagePadding = 4
-        configuration.titleLineBreakMode = .byTruncatingTail
+        configuration.titleLineBreakMode = wrapsTitle ? .byWordWrapping : .byTruncatingTail
+        if wrapsTitle { configuration.titleAlignment = .trailing }
         configuration.baseForegroundColor = .secondaryLabel
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 0)
         button.configuration = configuration
-        button.titleLabel?.numberOfLines = 1
+        button.titleLabel?.numberOfLines = wrapsTitle ? 2 : 1
+        if wrapsTitle { button.contentHorizontalAlignment = .trailing }
         button.showsMenuAsPrimaryAction = true
         button.translatesAutoresizingMaskIntoConstraints = false
         addSubview(button)
@@ -36,6 +44,11 @@ final class ChoiceMenu: UIControl {
         refresh()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func replaceItems(_ titles: [String]) {
+        items = titles
+        refresh()
+    }
 
     func setTitle(_ title: String?, forSegmentAt index: Int) {
         guard items.indices.contains(index) else { return }
@@ -54,30 +67,50 @@ final class ChoiceMenu: UIControl {
         let insets = configuration.contentInsets
         let imageWidth = configuration.image.map { $0.size.width + configuration.imagePadding } ?? 0
         let width = ceil(titleWidth + insets.leading + insets.trailing + imageWidth + 2)
-        return CGSize(width: max(measured.width, width), height: measured.height)
+        let naturalWidth = max(measured.width, width)
+        guard wrapsTitle else { return CGSize(width: naturalWidth, height: measured.height) }
+        let lineCount: CGFloat = width > accessoryWidthLimit ? 2 : 1
+        let height = ceil(font.lineHeight * lineCount + insets.top + insets.bottom)
+        return CGSize(width: min(naturalWidth, accessoryWidthLimit), height: lineCount == 1 ? min(height, measured.height) : height)
     }
     override func sizeThatFits(_ size: CGSize) -> CGSize { intrinsicContentSize }
+
+    func fitAccessory(tableWidth: CGFloat, title: String, hasIcon: Bool) {
+        guard wrapsTitle, tableWidth > 0 else { return }
+        let font = UIFont.preferredFont(forTextStyle: .body)
+        let titleWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        // Leave room for the grouped table insets, cell margins and the leading icon.
+        let reservedWidth = titleWidth + (hasIcon ? 42 : 0) + 114
+        accessoryWidthLimit = max(44, tableWidth - reservedWidth)
+        invalidateIntrinsicContentSize()
+    }
 
     private func refresh() {
         button.configuration?.title = selectedTitle
         func action(_ index: Int) -> UIAction {
             UIAction(title: items[index], attributes: disabledItems.contains(index) ? .disabled : [],
                      state: index == selectedSegmentIndex ? .on : .off) { [weak self] _ in
-                guard let self, self.selectedSegmentIndex != index else { return }
+                guard let self, self.reappliesSelection || self.selectedSegmentIndex != index else { return }
                 self.selectedSegmentIndex = index
                 self.sendActions(for: .valueChanged)
             }
         }
-        let grouped = Set(groups.flatMap(\.indices))
-        var children: [UIMenuElement] = items.indices.filter { !grouped.contains($0) }.map(action)
-        for group in groups {
+        func groupMenu(_ group: Group) -> UIMenu? {
             let indices = group.indices.filter { items.indices.contains($0) }
-            guard !indices.isEmpty else { continue }
-            let menu = UIMenu(title: group.title,
-                              image: indices.contains(selectedSegmentIndex) ? UIImage(systemName: "checkmark") : nil,
-                              children: indices.map(action))
-            children.append(menu)
+            guard !indices.isEmpty else { return nil }
+            return UIMenu(title: group.title,
+                          image: indices.contains(selectedSegmentIndex) ? UIImage(systemName: "checkmark") : nil,
+                          options: group.title.isEmpty ? .displayInline : [],
+                          children: indices.map(action))
         }
+        let grouped = Set((groups + leadingGroups).flatMap(\.indices))
+        var children: [UIMenuElement] = items.indices.filter { !grouped.contains($0) }.map(action)
+        children.append(contentsOf: groups.compactMap(groupMenu))
+        let leading: [UIMenuElement] = leadingGroups.flatMap { group -> [UIMenuElement] in
+            if group.title.isEmpty { return group.indices.filter { items.indices.contains($0) }.map(action) }
+            return groupMenu(group).map { [$0] } ?? []
+        }
+        if !leading.isEmpty { children.insert(UIMenu(title: "", options: .displayInline, children: leading), at: 0) }
         button.menu = UIMenu(children: children)
         invalidateIntrinsicContentSize()
         // As a table accessory view the frame is not managed by Auto Layout.
@@ -258,7 +291,9 @@ final class SettingsPageController: UITableViewController {
             guard let detail = row.subtitle ?? row.detail,
                   let cell = tableView.cellForRow(at: indexPath),
                   var content = cell.contentConfiguration as? UIListContentConfiguration else { continue }
-            content.secondaryText = detail()
+            let updated = detail()
+            guard content.secondaryText != updated else { continue }
+            content.secondaryText = updated
             cell.contentConfiguration = content
         }
     }
@@ -303,6 +338,7 @@ final class SettingsPageController: UITableViewController {
                 cell.accessoryType = .disclosureIndicator; cell.selectionStyle = .default
             case .control(let control):
                 control.removeFromSuperview()
+                (control as? ChoiceMenu)?.fitAccessory(tableWidth: tableView.bounds.width, title: row.title, hasIcon: row.icon != nil)
                 control.translatesAutoresizingMaskIntoConstraints = true
                 control.sizeToFit()
                 cell.accessoryView = control
@@ -343,9 +379,9 @@ final class SettingsPageController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard let delete = sections[indexPath.section].rows[indexPath.row].onDelete else { return nil }
+        let title = sections[indexPath.section].rows[indexPath.row].title
         let configuration = UISwipeActionsConfiguration(actions: [UIContextualAction(style: .destructive, title: CWL("删除")) { [weak self] _, _, done in
             guard let self else { done(false); return }
-            let title = self.sections[indexPath.section].rows[indexPath.row].title
             let confirmation = UIAlertController(title: CWL("删除“{1}”？", [String(describing: title)]), message: CWL("删除后无法撤销。"), preferredStyle: .alert)
             confirmation.addAction(UIAlertAction(title: CWL("取消"), style: .cancel) { _ in done(false) })
             confirmation.addAction(UIAlertAction(title: CWL("删除"), style: .destructive) { _ in

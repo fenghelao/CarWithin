@@ -10,8 +10,19 @@ private final class Box<T>: @unchecked Sendable {
     func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
     func set(_ value: T) { lock.lock(); self.value = value; lock.unlock() }
 }
+enum PxcConnection {
+    enum Variant { case standard, standardHeartbeat, storr500, ns150la, ns125la, ns150gx25, yilianTravel, qj600RS, ufr150vvl, easyConnLegacy, zontes150D, cfmoto800MTX, voge250RR, nwt150Pro2025 }
+}
 struct CfmotoProfile {
-    let width: Int; let height: Int; let fps: Int; let bitrate: Int; let label: String; var discoversEasyConn = false
+    let width: Int; let height: Int; let fps: Int; let bitrate: Int; let label: String
+    var discoversEasyConn = false
+    var pxcVariant: PxcConnection.Variant = .standard
+    var acknowledgesChannelAuth = false
+    var acknowledgesInstrumentLog = false
+    var requiresFreshVideoAfterCodecFailure = false
+    var packageOverride: String? = nil
+    var usesAdvancedEasyConnProfile = false
+    var overridesLegacyCaptureSize = false
 }
 struct ConfigurationError: Error { let message: String; init(_ message: String) { self.message = message } }
 final class ThinkerRideBLE {
@@ -21,8 +32,127 @@ final class ThinkerRideBLE {
 }
 @main struct MotorcycleProtocolTests {
     static func main() throws {
-        try expect(MotorcycleProfile.allCases.count == 15, "profile list")
+        let motoplay: [MotorcycleProfile] = [.cfmoto450MT, .cfmoto450NK, .cfmoto675NK, .cfmoto800NKAdvanced]
+        let profilesByTransport: [(MotorcycleProfile.Transport, Set<MotorcycleProfile>)] = [
+            (.easyConn, [.cfmoto700MT, .cfmoto800MT, .cfmoto800MTX, .cfmoto675SRR, .benelliTRK, .vogeDS800X,
+                         .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .ns150la, .sundiroNS125LA,
+                         .ns150gx25, .wuyangNWG150, .nwt150Pro2025, .zongshenRT150E, .ufr150vvl, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .voge250RR,
+                         .kove800XEasyConn, .kove450RRHighPerf, .benelli552X2024, .benelli552X2024Test2, .benelli552X2025, .benelli552X2026, .zontes150D,
+                         .cfmoto450MT, .cfmoto450NK, .cfmoto675NK, .cfmoto800NKAdvanced, .wuyangNWF150, .storr500, .vogeDS625X]),
+            (.yunmo, [.kove625X, .moriniXCape1200]),
+            (.thinkerRide, [.kove450Rally, .kove800X, .kove450R]),
+            (.shouqu, [.shouqu, .shouqu5, .shouqu62, .shouqu5JPEG]),
+            (.erya, [.koveInstrument, .kove650, .kove450RR]),
+            (.kove24, [.kove800XTravel24]),
+            (.kove450RRH264, [.kove450RRManIsland2]),
+            (.kove800XEY, [.kove800XHard])
+        ]
+        try expect(Set(profilesByTransport.flatMap { $0.1 }) == Set(MotorcycleProfile.allCases), "every motorcycle profile has a tested transport")
+        for (transport, expected) in profilesByTransport {
+            try expect(Set(MotorcycleProfile.allCases.filter { $0.transport == transport }) == expected, "\(transport) profile mapping")
+        }
+        let benelli = [MotorcycleProfile.benelli552X2024, .benelli552X2024Test2, .benelli552X2025, .benelli552X2026]
+        try expect(Set(benelli.map(\.rawValue)).count == 4, "552X years have independent persistence keys")
+        let trk = MotorcycleProfile.benelliTRK.pxcProfile
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.overridesLegacyCaptureSize } == [.benelli552X2025], "only 2025 overrides negotiated capture size")
+        let generic552 = MotorcycleProfile.benelli552X2024.pxcProfile
+        try expect(generic552.width == 800 && generic552.height == 480 && generic552.bitrate == trk.bitrate && generic552.pxcVariant == .standard,
+                   "generic 2024 preset retains native TRK transport")
+        for profile in benelli.dropFirst() {
+            let legacy = profile.pxcProfile
+            let correctsCaptureSize = profile == .benelli552X2025
+            let expectedHeight = correctsCaptureSize ? 368 : 480
+            try expect(legacy.width == 800 && legacy.height == expectedHeight && legacy.fps == 30 && legacy.bitrate == 6_000_000
+                       && legacy.overridesLegacyCaptureSize == correctsCaptureSize,
+                       "552X legacy defaults match the contributor's working encoder")
+            try expect(legacy.pxcVariant == .easyConnLegacy && legacy.discoversEasyConn && legacy.label == profile.title,
+                       "552X legacy transport and per-year label")
+            try expect(profile.defaultAddress == "192.168.0.1", "552X default dashboard address")
+        }
+        try expect(benelli.allSatisfy(\.isExperimental), "new upstream integration requires vehicle retesting")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.pxcVariant == .easyConnLegacy } == Array(benelli.dropFirst()) + motoplay,
+                   "OpenCfMoto engine remains limited to explicit 552X and MotoPlay presets")
+        try expect(motoplay.allSatisfy { $0.isExperimental && $0.defaultAddress.isEmpty && $0.autoStartPxcProfile == nil },
+                   "MotoPlay profiles are opt-in and require a verified vehicle hotspot")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.usesAdvancedEasyConnProfile } == [.cfmoto800NKAdvanced],
+                   "800NK Advanced selects the distinct CFDL26 profile")
+        let defaultsName = "carwithin-motoplay-test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let mt450 = MotorcycleProfile.cfmoto450MT
+        mt450.rememberMotoplayCanvas(width: 1024, height: 576, ssid: "dash-a", defaults: defaults)
+        mt450.rememberMotoplayCanvas(width: 1023, height: 576, ssid: "dash-a", defaults: defaults)
+        try expect(mt450.motoplaySourceCanvas(ssid: "dash-a", defaults: defaults)?.width == 1024 &&
+                   mt450.motoplaySourceCanvas(ssid: "dash-b", defaults: defaults)?.width == 800 &&
+                   MotorcycleProfile.cfmoto800NKAdvanced.motoplaySourceCanvas(ssid: "dash-a", defaults: defaults)?.height == 712,
+                   "valid learned canvases stay isolated by model and dashboard network")
+        DisplayViewArea(left: 16).save(output: 67, instrument: "dash-a", defaults: defaults)
+        try expect(DisplayViewArea.load(output: 67, instrument: "dash-a", defaults: defaults).left == 16 &&
+                   DisplayViewArea.load(output: 67, instrument: "dash-b", defaults: defaults).top == 22 &&
+                   DisplayViewArea.load(output: 46, defaults: defaults).bottom == 30,
+                   "MotoPlay margins stay per dashboard and preserve the older Kove default")
+        DisplayViewArea.full.save(output: 67, instrument: "dash-b", defaults: defaults)
+        try expect(DisplayViewArea.load(output: 67, instrument: "dash-b", defaults: defaults).isFull,
+                   "800NK Advanced can opt out of its default top margin")
+        let mtx800 = MotorcycleProfile.cfmoto800MTX.pxcProfile
+        try expect(mtx800.width == 672 && mtx800.height == 1104 && mtx800.fps == 30 && mtx800.bitrate == 3_500_000
+                   && mtx800.discoversEasyConn && mtx800.pxcVariant == .cfmoto800MTX
+                   && !mtx800.acknowledgesInstrumentLog && mtx800.packageOverride == nil,
+                   "800MT-X uses 672x1104 (1.5x of 448x736) portrait PXC settings")
+        try expect(MotorcycleProfile.cfmoto800MTX.menuTitle.hasSuffix(CWL("（实验）")),
+                   "800MT-X remains marked experimental until verified on vehicle")
+        let nwt = MotorcycleProfile.nwt150Pro2025
+        try expect(nwt.isExperimental && nwt.defaultAddress.isEmpty && nwt.pxcProfile.discoversEasyConn
+                   && nwt.pxcProfile.width == 1024 && nwt.pxcProfile.height == 608
+                   && nwt.pxcProfile.pxcVariant == .nwt150Pro2025,
+                   "NWT150 requires its own experimental EasyConn preset")
+        let nwg = MotorcycleProfile.wuyangNWG150.pxcProfile
+        try expect(nwg.width == 1024 && nwg.height == 600 && nwg.pxcVariant == .ns150la && nwg.discoversEasyConn,
+                   "NWG150 uses its instrument canvas and the handshake tested on the vehicle")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.acknowledgesChannelAuth }
+                   == [.ns150gx25, .wuyangNWG150, .wuyangNWF150],
+                   "only presets that require the channel authentication acknowledgement enable it")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.acknowledgesInstrumentLog } == [.wuyangNWG150],
+                   "NWG150-only acknowledgement is isolated from other presets")
+        try expect(nwg.requiresFreshVideoAfterCodecFailure, "NWG150 resumes projection from a fresh frame")
+        let honda = MotorcycleProfile.ns150la.pxcProfile
+        try expect(honda.pxcVariant == .ns150la && honda.discoversEasyConn, "NS150LA uses its EasyConn variant")
+        let ns150gx = MotorcycleProfile.ns150gx25.pxcProfile
+        try expect(ns150gx.pxcVariant == .ns150gx25 && ns150gx.discoversEasyConn && ns150gx.width == 1600 && ns150gx.height == 700 && ns150gx.bitrate == 4_000_000,
+                   "NS150GX 2025 uses its EasyConn variant and 2x 800x350 canvas")
+        try expect(MotorcycleProfile.ns150gx25.menuTitle == MotorcycleProfile.ns150gx25.title, "verified NS150GX (2025) menu title omits experimental suffix")
+        let nwf = MotorcycleProfile.wuyangNWF150.pxcProfile
+        try expect(nwf.width == 600 && nwf.height == 726 && nwf.pxcVariant == .ns150gx25 && nwf.bitrate == 4_000_000, "NWF150 portrait")
+        let storr = MotorcycleProfile.storr500.pxcProfile
+        try expect(storr.width == 480 && storr.height == 624 && storr.pxcVariant == .storr500, "STORR500 aligned portrait")
+        try expect(MotorcycleProfile.vogeDS625X.pxcProfile.pxcVariant == .qj600RS, "DS625X clock response")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.pxcVariant == .standardHeartbeat } == [.zontes368G, .cfmoto500SR], "dual heartbeat isolated")
+        for model in [MotorcycleProfile.wuyangNWF150, .storr500, .vogeDS625X] {
+            try expect(model.isExperimental && !model.title.isEmpty, "new models are experimental")
+        }
+        let rt150e = MotorcycleProfile.zongshenRT150E.pxcProfile
+        try expect(rt150e.width == 480 && rt150e.height == 720 && rt150e.fps == 24 && rt150e.pxcVariant == .ns125la && rt150e.packageOverride == "net.easyconn.carman.easyride", "RT150E portrait PXC settings")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.packageOverride != nil } == [.zongshenRT150E, .ufr150vvl, .zontes150D], "PXC package override limited to the designated profiles")
+        try expect(MotorcycleProfile.allCases.filter { $0.pxcProfile.pxcVariant != .standard } == [.cfmoto800MTX, .zontes368G, .ns150la, .sundiroNS125LA, .ns150gx25, .wuyangNWG150, .nwt150Pro2025, .zongshenRT150E, .ufr150vvl, .qjSaisai600RS, .cfmoto500SR, .kove800XEasyConn, .voge250RR, .benelli552X2024Test2, .benelli552X2025, .benelli552X2026, .zontes150D] + motoplay + [.wuyangNWF150, .storr500, .vogeDS625X],
+                   "only known profiles use nonstandard PXC variants")
+        try expect(MotorcycleProfile.cfmoto700MT.autoStartPxcProfile != nil
+                   && MotorcycleProfile.benelli552X2025.autoStartPxcProfile == nil
+                   && MotorcycleProfile.kove450RR.autoStartPxcProfile == nil,
+                   "automatic start is only offered for supported EasyConn probes")
+        let voge = MotorcycleProfile.voge250RR
+        try expect(voge.transport == .easyConn && voge.pxcProfile.pxcVariant == .voge250RR
+                   && voge.width == 800 && voge.height == 480, "250RR uses its own PXC profile")
+        let package = "net.easyconn.carman.neutral"
+        let hex = package.utf8.map { String(format: "%02x", $0) }.joined()
+        try expect(EasyConnDiscovery.vogeTXTValue(Data(hex.utf8)) == package
+                   && EasyConnDiscovery.vogeTXTValue(Data("10930".utf8)) == "10930", "250RR mDNS TXT values")
         try expect(MotorcycleProfile.kove625X.transport == .yunmo && MotorcycleProfile.kove450Rally.transport == .thinkerRide, "KOVE transports isolated")
+        try expect(MotorcycleProfile.kove625X.menuTitle == MotorcycleProfile.kove625X.title, "verified 625X menu title")
+        try expect(MotorcycleProfile.kove450RRManIsland2.menuTitle == MotorcycleProfile.kove450RRManIsland2.title, "road-tested 450RR H.264 omits experimental suffix")
+        for profile in [MotorcycleProfile.shouqu, .shouqu5, .shouqu5JPEG, .shouqu62, .zontes368G] {
+            try expect(profile.menuTitle.hasSuffix(CWL("（实验）")), "unverified or reproducibly unstable instrument remains experimental")
+        }
+        try expect(MotorcycleProfile.koveInstrument.menuTitle == MotorcycleProfile.koveInstrument.title + CWL("（实验）"), "Erya remains experimental")
         try expect(MotorcycleProfile.kove450Rally.byteCatBLE && !MotorcycleProfile.kove800X.byteCatBLE, "BLE dialect per model")
         try expect(MotorcycleProfile.benelliTRK.pxcProfile.discoversEasyConn, "new EasyConn discovery gated")
         let query = YunmoProtocol.simple(0xb0, Data([1, 0, 1]))
@@ -46,6 +176,15 @@ final class ThinkerRideBLE {
             let bytes = corruptBytes.get(); corruptBytes.set(Data(bytes.dropFirst(n))); return Data(bytes.prefix(n))
         } } catch { rejected = true }
         try expect(rejected, "corrupt checksum rejected")
+        for (command, length, trailer) in [(0xa0, 513, 0), (0x41, 512, 0), (0x41, 513, 1)] {
+            var bytes = YunmoProtocol.simple(UInt8(command), Data(repeating: 0, count: length))
+            bytes[bytes.count - 1] = UInt8(trailer)
+            var accepted = true
+            do { _ = try YunmoProtocol.read(kove625X: true) { count in
+                let chunk = Data(bytes.prefix(count)); bytes.removeFirst(count); return chunk
+            } } catch { accepted = false }
+            try expect(!accepted, "625X exception requires the observed command, length and zero trailer")
+        }
         let wire = try YunmoProtocol.jpeg(Data([255,216,255,217]), id: 0x12345678)
         try expect(wire.count == 72 && wire[4] == 0x1d && wire[15] == 0, "JPEG envelope")
         try expect(wire[5] == 0 && wire[6] == 2 && wire[8] == 4, "JPEG length")
@@ -67,10 +206,46 @@ final class ThinkerRideBLE {
         let objects = stream.append(Data("result\",\"result\":1}{\"a\":\"}\\\"\"}".utf8))
         try expect(objects.count == 2 && (objects[0]["result"] as? Int) == 1, "fragment assembly and escaped quote")
         try eryaFlow()
+        try ityH264Flow()
+        try easyConnQR()
         try socketFlow()
+        try socketFlow(kove625X: true)
         try thinkerFlow()
         print("PASS motorcycle: Erya/Yunmo wire fixtures, bounds, JPEG, BLE framing, TCP negotiation, ACK backpressure, cancellation")
     }
+    static func ityH264Flow() throws {
+        let control = try TailingSocket.listening(localIP: "127.0.0.1", port: 0)
+        let video = try TailingSocket.listening(localIP: "127.0.0.1", port: 0)
+        let connection = EryaConnection(ityH264: true, log: { _ in })
+        defer { connection.close(); control.close(); video.close() }
+        let peerDone = DispatchSemaphore(value: 0)
+        let peerError = Box<Error?>(nil)
+        let sample = Data([0, 0, 0, 1, 0x65, 0x88])
+        DispatchQueue.global().async {
+            defer { peerDone.signal() }
+            do {
+                let c = try control.accept(remoteIP: "127.0.0.1")
+                defer { c.close() }
+                let activation = try EryaProtocol.readControl { try c.readExactly($0, timeout: 3) }
+                try expect(activation["fun"] as? String == "activate", "ITY control startup")
+                let v = try video.accept(remoteIP: "127.0.0.1")
+                defer { v.close() }
+                try expect(v.readExactly(16) == EryaProtocol.start(width: 1280, height: 640), "ITY start canvas")
+                try v.write(Data([0xfe,0xfe,0x4f,0x4b,0x80,2,0,5,0,5,0x80,2,10,0xd0,7]))
+                let frame = try v.readExactly(16 + sample.count, timeout: 3)
+                try expect(frame[3] == 7 && frame.dropFirst(16) == sample, "ITY H.264 sends without JPEG ACK")
+                try expect(v.readExactly(12) == EryaProtocol.packet(5), "ITY stop packet")
+            } catch { peerError.set(error) }
+        }
+        let size = try connection.start(local: "127.0.0.1", target: "127.0.0.1",
+                                        videoPort: video.localPort, controlPort: control.localPort)
+        try expect(size == (1280, 640), "ITY negotiated canvas")
+        try connection.sendH264(sample)
+        connection.close()
+        try expect(peerDone.wait(timeout: .now() + 4) == .success, "ITY shutdown")
+        if let failure = peerError.get() { throw failure }
+    }
+
     static func eryaFlow() throws {
         try expect(EryaProtocol.start() == Data([0xaa,0xbb,0xcc,4,0,0,0,0,4,0,0,0,0xe0,1,0x80,2]), "Erya independent start fixture")
         let wire = try EryaProtocol.jpeg(Data([255,216,255,217]), milliseconds: 0x12345678)
@@ -137,6 +312,23 @@ final class ThinkerRideBLE {
         try expect(cancelled.wait(timeout: .now() + 2) == .success, "Erya cancellation wakes producer")
         try expect(done.wait(timeout: .now() + 3) == .success && peerError.get() == nil && sendError.get() == nil, "Erya TCP teardown")
     }
+    static func easyConnQR() throws {
+        let ride = EasyConnInstrumentQR(text: "https://example.invalid/_ylqx?SSID=QJ%20Dash&PWD=demo+password&ip=192.168.0.1&action=0")
+        try expect(ride?.ssid == "QJ Dash" && ride?.password == "demo+password" && ride?.address == "192.168.0.1"
+                   && ride?.usesWiFiDirect == true, "EasyConn QR URL, literal plus and WLAN mode")
+        let wifi = EasyConnInstrumentQR(text: #"WIFI:T:WPA;S:My\;Dash;P:example\:pass;;"#)
+        try expect(wifi?.ssid == "My;Dash" && wifi?.password == "example:pass" && wifi?.usesWiFiDirect == false,
+                   "EasyConn standard Wi-Fi QR with escaped separators")
+        let open = EasyConnInstrumentQR(text: "WIFI:T:nopass;S:OpenDash;;")
+        try expect(open?.password == "", "EasyConn explicit open network")
+        let unknown = EasyConnInstrumentQR(text: "ssid=DIRECT-Dash&action=8")
+        try expect(unknown?.password == nil && unknown?.usesWiFiDirect == true, "EasyConn missing password stays unknown")
+        let moto = EasyConnInstrumentQR(text: "Wifi=Moto%20Dash#demo%23pass")
+        try expect(moto?.ssid == "Moto Dash" && moto?.password == "demo#pass", "EasyConn MotoFun QR")
+        try expect(EasyConnInstrumentQR(text: "ssid=Dash&port1=8200&port2=11113") == nil, "EasyConn does not import EYLink port pairs")
+        try expect(EasyConnInstrumentQR(text: "ssid=Dash&ip=8.8.8.8") == nil, "EasyConn rejects nonlocal target address")
+        try expect(EasyConnInstrumentQR(text: "https://example.invalid/download?name=App") == nil, "EasyConn rejects unrelated URL")
+    }
     static func thinkerFlow() throws {
         let connection = ThinkerRideConnection(profile: .kove450Rally, log: { _ in })
         let failureBox = Box<Error?>(nil), started = DispatchSemaphore(value: 0)
@@ -170,7 +362,7 @@ final class ThinkerRideBLE {
         do { try connection.send(sample) } catch { rejected = true }
         try expect(rejected, "Thinker stopped connection rejects frames")
     }
-    static func socketFlow() throws {
+    static func socketFlow(kove625X: Bool = false) throws {
         let server = try TailingSocket.listening(localIP: "127.0.0.1", port: 8200)
         let peerError = Box<Error?>(nil), frames = Box(0)
         let mayAck = DispatchSemaphore(value: 0), peerDone = DispatchSemaphore(value: 0)
@@ -182,8 +374,24 @@ final class ThinkerRideBLE {
                 try expect(query.command == 0xb0, "TCP dimension query")
                 let mode = try YunmoProtocol.read { try socket.readExactly($0) }
                 try expect(mode.command == 0xa0 && mode.payload == Data([6]), "TCP mode request")
+                if kove625X {
+                    var payload = Data(repeating: 0, count: 513)
+                    payload[512] = 0x47 // Reproduces the observed calculated checksum of 0x8e.
+                    var auxiliary = YunmoProtocol.simple(0x41, payload)
+                    try expect(auxiliary.last == 0x8e, "625X auxiliary checksum fixture")
+                    auxiliary[auxiliary.count - 1] = 0
+                    try socket.write(auxiliary)
+                }
                 try socket.write(YunmoProtocol.simple(0x32, Data([0,0,0,0,2,128,1,224])))
-                try socket.write(YunmoProtocol.simple(0xa0, Data([6])))
+                if kove625X {
+                    try socket.write(YunmoProtocol.simple(0x33, Data()))
+                    for _ in 0..<2 {
+                        let retry = try YunmoProtocol.read { try socket.readExactly($0, timeout: 4) }
+                        try expect(retry.command == 0xa0 && retry.payload == Data([6]), "625X retries mode before falling back")
+                    }
+                } else {
+                    try socket.write(YunmoProtocol.simple(0xa0, Data([6])))
+                }
                 for i in 0..<3 {
                     let h = [UInt8](try socket.readExactly(40))
                     let length = (0..<4).reduce(0) { $0 | Int(h[8+$1]) << (8*$1) }
@@ -195,7 +403,7 @@ final class ThinkerRideBLE {
                 _ = try socket.readExactly(1, timeout: 4)
             } catch { peerError.set(error) }
         }
-        let connection = YunmoConnection(log: { _ in }); defer { connection.close(); server.close() }
+        let connection = YunmoConnection(kove625X: kove625X, log: { _ in }); defer { connection.close(); server.close() }
         let size = try connection.start(local: "127.0.0.1", target: "127.0.0.1")
         try expect(size.0 == 640 && size.1 == 480, "TCP negotiated size")
         try connection.send(Data([255,216,255,217])); try connection.send(Data([255,216,255,217]))

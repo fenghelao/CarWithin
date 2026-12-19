@@ -30,11 +30,13 @@ struct TailingPorts {
 final class TailingConnection: @unchecked Sendable {
     private let localIP: String
     private var targetIP: String
+    private let qianjiang: Bool
     private let profile: TailingDisplayProfile
     private let phone: TailingPhoneInfo
     private let ports: TailingPorts
     private let identityProvider: () throws -> TailingIdentity
     private let log: (String) -> Void
+    private let onInput: ((ZeehoInputEvent) -> Void)?
     private let condition = NSCondition()
     private var resources: [TailingSocket] = []
     private var timers: [DispatchSourceTimer] = []
@@ -53,10 +55,14 @@ final class TailingConnection: @unchecked Sendable {
     private var dashboard: String { profile.isZeeho ? CWL("极核") : CWL("台铃") }
 
     init(localIP: String, targetIP: String, profile: TailingDisplayProfile, phone: TailingPhoneInfo,
+         qianjiang: Bool = false,
          ports: TailingPorts = .ios, identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
+         onInput: ((ZeehoInputEvent) -> Void)? = nil,
          log: @escaping (String) -> Void) {
+        self.qianjiang = qianjiang
         self.localIP = localIP; self.targetIP = targetIP; self.profile = profile; self.phone = phone
-        self.ports = ports; self.identityProvider = identityProvider; self.log = log
+        self.ports = ports; self.identityProvider = identityProvider; self.onInput = onInput
+        self.log = log
     }
 
     @discardableResult
@@ -67,6 +73,7 @@ final class TailingConnection: @unchecked Sendable {
         if targetIP.isEmpty && isZeeho {
             log("极核正在自动查找仪表 IP，本机 Wi-Fi 地址 \(localIP)")
             let discovered = try TailingDiscovery.connect(localIP: localIP, port: ports.announcement,
+                preferBonjour: !qianjiang,
                 track: { [self] in try tracked($0) }, check: { [self] in try checkHealth() })
             targetIP = discovered.address
             discoveredSocket = discovered.socket
@@ -84,22 +91,33 @@ final class TailingConnection: @unchecked Sendable {
             DispatchQueue.global(qos: .userInitiated).async { [self] in accept(server, port: port) }
         }
         log("\(dashboard) TCP 已监听 \(localIP):\(ports.control)/\(ports.auxiliary)/\(ports.video)，正在协商")
-        let announcement: TailingSocket
+        let announcement: TailingSocket?
         if let discoveredSocket { announcement = discoveredSocket }
         else {
-            announcement = try tracked(TailingSocket.create())
-            try announcement.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
+            let candidate = try tracked(TailingSocket.create())
+            do {
+                try candidate.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
+                announcement = candidate
+            } catch {
+                candidate.close()
+                guard qianjiang else { throw error }
+                try checkHealth()
+                log("钱江仪表探测未连接，等待仪表回连")
+                announcement = nil
+            }
         }
-        defer { announcement.close() }
-        try announcement.write(TailingProtocol.control(0x70000010, payload: TailingProtocol.json([
-            "phoneType": "iOS", "packageName": phone.package
-        ])))
-        let reply = try TailingProtocol.readControl { try announcement.readExactly($0, timeout: 3) }
-        guard reply.command == 0x70000011,
-              try TailingProtocol.object(reply.payload)["status"] as? Bool == true else {
-            throw TailingError.protocolFailure(CWL("仪表未接受 iOS 投屏请求"))
+        defer { announcement?.close() }
+        if let announcement {
+            try announcement.write(TailingProtocol.control(0x70000010, payload: TailingProtocol.json([
+                "phoneType": "iOS", "packageName": phone.package
+            ])))
+            let reply = try TailingProtocol.readControl { try announcement.readExactly($0, timeout: 3) }
+            guard reply.command == 0x70000011,
+                  try TailingProtocol.object(reply.payload)["status"] as? Bool == true else {
+                throw TailingError.protocolFailure(CWL("仪表未接受 iOS 投屏请求"))
+            }
         }
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(qianjiang ? 60 : 20)
         condition.lock()
         defer { condition.unlock() }
         while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted || (isZeeho && reverseControl == nil)) {
@@ -107,7 +125,7 @@ final class TailingConnection: @unchecked Sendable {
         }
         try checkLocked()
         guard let mediaSize else { throw TailingError.protocolFailure("仪表启动了视频但未协商画面尺寸") }
-        if isZeeho {
+        if isZeeho && !qianjiang {
             UserDefaults.standard.set(targetIP, forKey: TailingDiscovery.savedAddressKey)
             log("极核仪表连接地址 \(targetIP)，PXC 握手及媒体协商通过")
         }
@@ -261,6 +279,8 @@ final class TailingConnection: @unchecked Sendable {
             }
             var payload = Data()
             switch request.command {
+            case 0x10430 where qianjiang, 0x10630 where qianjiang:
+                break
             case 0x10000, 0x20000, 0x10740, 0x10040, 0x70000000:
                 break
             case 0x10690 where isZeeho, 0x10780 where isZeeho:
@@ -269,6 +289,17 @@ final class TailingConnection: @unchecked Sendable {
             case 0x103e0 where isZeeho:
                 // 0x103e1 是收件确认。序列号校验结果使用独立命令。
                 log(CWL("极核收到序列号校验请求，等待仪表继续媒体协商"))
+            case 0x10350 where isZeeho && onInput != nil:
+                // 极核把件按键：{"code":ECBtnCode,"type":ECBtnEventType}；不确认时仪表会重发。
+                if let button = ZeehoInputParsing.parseButton(request.payload) {
+                    log(String(format: CWL("极核按键 %@（0x%04X），事件 %@"),
+                               ZeehoButtonCode.name(button.code), button.code,
+                               ZeehoKeyEventType.name(button.type)))
+                    onInput?(.button(code: button.code, type: button.type))
+                } else {
+                    logInput("极核按键 0x10350", request.payload)
+                }
+                // 空载荷，稍后统一回 0x10351。
             case 0x10010:
                 let object = try TailingProtocol.object(request.payload)
                 guard let name = object["HUName"] as? String, !name.isEmpty, name.utf8.count <= 128,
@@ -278,6 +309,7 @@ final class TailingConnection: @unchecked Sendable {
                 if isZeeho && name == "TL-DASH-V2" {
                     throw TailingError.protocolFailure(CWL("目标报告台铃 TL-DASH-V2，请检查仪表配置"))
                 }
+                if isZeeho && !qianjiang { recordCapabilities(object) }
                 if !isZeeho && name != "TL-DASH-V2" {
                     throw TailingError.protocolFailure(CWL("目标能力不是已支持的 TL-DASH-V2"))
                 }
@@ -339,6 +371,14 @@ final class TailingConnection: @unchecked Sendable {
                 startHeartbeat(socket)
             }
         }
+    }
+
+    /// 仪表在 0x10010 里可能带回 supportFunction 位图；记下来供设置页展示，也方便排查。
+    private func recordCapabilities(_ object: [String: Any]) {
+        guard let bits = object["supportFunction"] as? UInt32 else { return }
+        let summary = ZeehoCapabilities.summary(bits: bits)
+        UserDefaults.standard.set(summary, forKey: ZeehoCapabilities.defaultsKey)
+        log("极核仪表能力：supportFunction=" + summary)
     }
 
     private func replyControl(_ socket: TailingSocket, _ request: TailingProtocol.Control, payload: Data) throws {
@@ -441,7 +481,6 @@ final class TailingConnection: @unchecked Sendable {
             case 0x60:
                 response = 0x61; payload = try TailingProtocol.json(["supportFunction": 0])
             case 0x20:
-                // 仪表屏触摸/按键事件：当前只记录原始载荷，拿到真实帧后再决定转发方式。
                 logInput("反控触摸 0x20", request.payload)
                 continue
             default:
